@@ -1,0 +1,5 @@
+# Coloque aqui os tickers das ações que você comprou, um por linha.
+# Elas sempre entram na análise, mesmo que não estejam entre as melhores do filtro.
+# Linhas com # são comentários. Exemplo (apague o # para usar):
+# BBAS3
+# TAEE11
