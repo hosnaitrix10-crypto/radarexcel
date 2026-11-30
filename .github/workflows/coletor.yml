@@ -1,0 +1,35 @@
+name: Coletor de dados
+
+on:
+  schedule:
+    - cron: "30 21 * * 1-5"   # 21:30 UTC = 18:30 em Brasília, depois do fechamento
+  workflow_dispatch:          # permite rodar manualmente pelo botão "Run workflow"
+
+permissions:
+  contents: write
+
+concurrency: coletor
+
+jobs:
+  coletar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: pip install -r coletor/requirements.txt
+
+      - name: Coletar dados
+        run: python coletor/coletor.py
+
+      - name: Salvar resultado no repositório
+        run: |
+          git config user.name "coletor-radar"
+          git config user.email "coletor@users.noreply.github.com"
+          git add dados
+          git diff --cached --quiet || (git commit -m "dados: atualização $(date -u +%F)" && git push)
