@@ -65,6 +65,15 @@ SETORES_PT = {
     "Healthcare": "Saúde", "Industrials": "Industriais", "Real Estate": "Imobiliário",
     "Technology": "Tecnologia", "Communication Services": "Comunicação",
 }
+def campo_para(nome):
+    """Casa o cabeçalho do Fundamentus com o campo; tolera variações de nome."""
+    if nome in MAPA:
+        return MAPA[nome]
+    if nome.startswith("div") and "patrim" in nome:   # 'Dív.Brut/ Patrim.' ou 'Div Br/ Patrim'
+        return "div_bruta_patrim"
+    return None
+
+
 # aproximação dos setores "BEST" do Barsi (bancos, energia, saneamento, seguros, telecom)
 BEST_PALAVRAS = ("Banks", "Insurance", "Utilities", "Telecom")
 
@@ -164,12 +173,14 @@ def parse_fundamentus(texto):
         ths = [norm(th.text_content()) for th in tr.xpath("./th")]
         if ths and "papel" in ths:
             cab = ths
+            nao_lidas = [h for h in ths if not campo_para(h)]
+            print("    colunas não usadas:", ", ".join(nao_lidas) or "nenhuma")
             continue
         tds = [td.text_content().strip() for td in tr.xpath("./td")]
         if cab and tds and len(tds) == len(cab):
             reg = {}
             for nome, valor in zip(cab, tds):
-                campo = MAPA.get(nome)
+                campo = campo_para(nome)
                 if not campo:
                     continue
                 reg[campo] = valor.upper() if campo == "ticker" else num(valor)
