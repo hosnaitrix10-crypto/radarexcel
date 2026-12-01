@@ -1,5 +1,5 @@
 {
- "atualizado": "2026-11-30T12:40:54+00:00",
+ "atualizado": "2026-12-01T00:03:27+00:00",
  "fonte": "Fundamentus (mercado inteiro) + Yahoo Finance (dividendos e setor das finalistas)",
  "total": 150,
  "nota": "dy, roe, roic, mrg_ebit, mrg_liq e cresc_rec_5a estão em pontos percentuais (6.5 = 6,5%). lpa = preco/pl e vpa = preco/pvp. dpa_5a = média anual dos dividendos dos últimos 5 anos fechados.",
@@ -3006,10 +3006,10 @@
    "dpa_12m": 0.0,
    "dpa_5a": null,
    "anos_dividendos": 0,
-   "div_atualizado": "2026-11-30T12:40:53+00:00",
    "setor": "Industriais",
    "industria": "Waste Management",
    "setor_best": "Não",
+   "div_atualizado": "2026-11-30T12:40:53+00:00",
    "setor_atualizado": "2026-11-30T12:40:53+00:00"
   },
   {
