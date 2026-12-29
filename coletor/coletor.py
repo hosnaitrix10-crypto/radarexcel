@@ -341,11 +341,18 @@ def main():
     if len(regs) < 200:
         sys.exit("Menos de 200 papéis lidos: o site mudou ou bloqueou. Dados antigos mantidos.")
 
-    # TODAS as ações com preço > 0 (sem pré-seleção). Duplicata de ticker:
-    # fica a de maior liquidez. Classes diferentes (PETR3/PETR4) ficam ambas.
+    # TODAS as ações reais: preço > 0 E liquidez média de 2 meses > 0.
+    # O Fundamentus mantém tickers "zumbis" (empresas que saíram da bolsa
+    # há anos, ex.: BELG3, última cotação em 2005) com preço velho e
+    # liquidez zero; esses são descartados. Exceção: ticker listado em
+    # carteira.txt fica mesmo sem liquidez (posição do dono). Duplicata de
+    # ticker: fica a de maior liquidez. Classes (PETR3/PETR4) ficam ambas.
+    carteira = set(ler_carteira())
     por_ticker = {}
     for r in regs:
         if not r.get("ticker") or not (r.get("preco") or 0) > 0:
+            continue
+        if not (r.get("liq_2m") or 0) > 0 and r["ticker"] not in carteira:
             continue
         t = r["ticker"]
         if t not in por_ticker or (r.get("liq_2m") or 0) > (por_ticker[t].get("liq_2m") or 0):
