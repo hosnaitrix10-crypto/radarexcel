@@ -2,18 +2,27 @@
 """
 Coletor do Radar - gera dados/dados.json, dados/dados.csv e dados/dados_en.csv
 
-Estratégia para gastar o mínimo de requisições:
-  1) UMA requisição ao Fundamentus traz o mercado inteiro (preço, P/L, P/VP,
-     dividend yield, ROE, ROIC, EV/EBIT, margens, dívida...).
-  2) Um pré-filtro por nota simples escolhe as N melhores candidatas
-     (mais as ações da sua carteira, listadas em coletor/carteira.txt).
-  3) Só essas finalistas recebem chamadas ao Yahoo Finance (histórico de
-     dividendos e setor), e com CACHE: o que já foi buscado há pouco tempo
-     não é buscado de novo.
+Estratégia (versão corrigida):
+  1) UMA requisição ao Fundamentus traz o mercado inteiro e TODAS as ações
+     com preço > 0 entram no CSV (sem pré-seleção de 150). Único filtro de
+     sanidade: ticker presente e preço > 0; duplicatas do mesmo ticker são
+     removidas mantendo a de maior liquidez.
+  2) Dividendos, setor e tendência (MM200/variação 12m) vêm do Yahoo Finance
+     para todas, com CACHE e RODÍZIO: a cada rodada atualiza no máximo
+     MAX_YAHOO_POR_RODADA papéis, os de cache mais antigo primeiro (quem
+     nunca foi buscado vai na frente; carteira própria tem prioridade).
+     Assim cabe no timeout de 30 min do GitHub Actions; na primeira rodada
+     completa (~700-1000 papéis) o cache enche em ~3-4 dias úteis, e depois
+     o rodízio mantém tudo fresco (dividendos/tendência a cada 7 dias,
+     setor a cada 90).
+  3) Selic vem da API do BCB (série 432) e gera a taxa_exigida usada pela
+     planilha: Selic - 3 p.p. (prêmio de risco de ~2 p.p. menos crescimento
+     nominal do dividendo de ~5 p.p.), piso de 8% e teto de 12%.
+     Com Selic a 13,75%, taxa = 10,75% —
+     bem mais realista que os 6% fixos antigos, que inflavam o preço teto.
 
 Rodar localmente:  python coletor/coletor.py
 """
-import bisect
 import csv
 import io
 import json
@@ -29,12 +38,19 @@ import requests
 from lxml import html as lh
 
 # ----------------------------------------------------------------- Configuração
-N_FINALISTAS = 150          # quantas ações recebem a análise completa
-LIQ_MIN = 1_000_000         # liquidez mínima (R$ negociados por dia, média 2 meses)
-REFRESH_DIV_DIAS = 7        # rebusca histórico de dividendos a cada X dias
+MAX_YAHOO_POR_RODADA = int(os.environ.get("RADAR_MAX_YAHOO", "250"))  # teto por rodada (rodízio)
+MAX_TEMPO_YAHOO_SEG = int(os.environ.get("RADAR_TEMPO_YAHOO", "1200"))  # orçamento de tempo do Yahoo (20 min)
+REFRESH_DIV_DIAS = 7        # rebusca dividendos/tendência a cada X dias
 REFRESH_SETOR_DIAS = 90     # rebusca setor a cada X dias
 PAUSA_YAHOO = 0.5           # segundos entre chamadas ao Yahoo
 MAX_FALHAS_SEGUIDAS = 8     # se o Yahoo falhar tanto, para e usa o cache
+# Taxa exigida (modelo de Gordon): DY exigido = custo de capital - crescimento
+# do dividendo. Custo de capital ~= Selic + 2 p.p. de prêmio de risco de ação;
+# crescimento nominal do dividendo ~= 5 p.p. (inflação + crescimento real
+# moderado). Líquido: Selic - 3 p.p. Piso/teto evitam extremos.
+CRESC_DIV_PP = 0.03
+TAXA_MIN, TAXA_MAX = 0.08, 0.12
+SELIC_FALLBACK = 0.1375     # usado só se a API do BCB falhar e não houver cache
 
 PASTA_SAIDA = "dados"
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -56,6 +72,10 @@ COLUNAS = [
     "ev_ebit", "ev_ebitda", "mrg_ebit", "mrg_liq", "liq_corr", "roic", "roe", "liq_2m",
     "patrim_liq", "div_bruta_patrim", "cresc_rec_5a", "lpa", "vpa",
     "dpa_12m", "dpa_5a", "anos_dividendos", "setor", "industria", "setor_best",
+    # --- colunas novas (ao final, sem quebrar as existentes) ---
+    # dy_real/payout/distancia_mm200/variacao_12m em pontos percentuais;
+    # selic/taxa_exigida como fração decimal (0.1375 = 13,75%).
+    "dy_real", "payout", "selic", "taxa_exigida", "distancia_mm200", "variacao_12m",
 ]
 
 SETORES_PT = {
@@ -189,54 +209,34 @@ def parse_fundamentus(texto):
     return registros
 
 
-# ----------------------------------------------------------------- Pré-seleção
-def _pct_rank(cands, campo, maior_melhor):
-    validos = sorted(c[campo] for c in cands if c.get(campo) is not None)
-    n = len(validos)
-    for c in cands:
-        v = c.get(campo)
-        if v is None or n < 2:
-            s = 0.5
-        else:
-            pos = bisect.bisect_left(validos, v) / (n - 1)
-            s = pos if maior_melhor else 1 - pos
-        c.setdefault("_notas", []).append(s)
+# ----------------------------------------------------------------- Selic (BCB)
+def buscar_selic(cache_antigo):
+    """Selic meta (% a.a.) da API do BCB, série 432. Fallback: cache, depois constante."""
+    try:
+        r = requests.get(
+            "https://api.bcb.gov.br/dados/serie/bcdata.sgs.432/dados/ultimos/1?formato=json",
+            timeout=30)
+        r.raise_for_status()
+        valor = float(r.json()[0]["valor"]) / 100.0
+        if 0 < valor < 0.40:
+            return valor
+    except Exception as e:  # noqa: BLE001
+        print(f"    aviso: BCB falhou ({type(e).__name__}); usando fallback da Selic")
+    for a in cache_antigo.values():
+        if a.get("selic"):
+            return a["selic"]
+    return SELIC_FALLBACK
 
 
-def pre_selecionar(regs, n, sempre):
-    cand = [
-        r for r in regs
-        if (r.get("preco") or 0) > 0 and (r.get("liq_2m") or 0) >= LIQ_MIN
-        and (r.get("pl") or 0) > 0 and (r.get("pvp") or 0) > 0 and (r.get("roe") or 0) > 0
-    ]
-    # uma classe por empresa (a mais líquida): PETR3 x PETR4 -> fica a de maior liquidez
-    por_raiz = {}
-    for r in cand:
-        k = r["ticker"][:4]
-        if k not in por_raiz or r["liq_2m"] > por_raiz[k]["liq_2m"]:
-            por_raiz[k] = r
-    cand = list(por_raiz.values())
-
-    for campo, maior in (("dy", True), ("roe", True), ("roic", True),
-                         ("pl", False), ("pvp", False), ("div_bruta_patrim", False)):
-        _pct_rank(cand, campo, maior)
-    for c in cand:
-        c["_score"] = sum(c["_notas"]) / len(c["_notas"])
-    cand.sort(key=lambda c: c["_score"], reverse=True)
-    escolhidas = {c["ticker"]: c for c in cand[:n]}
-
-    por_ticker = {r["ticker"]: r for r in regs}
-    for t in sempre:  # ações da carteira entram sempre, passando ou não pelo filtro
-        if t in por_ticker and t not in escolhidas:
-            escolhidas[t] = por_ticker[t]
-    return list(escolhidas.values())
+def taxa_exigida(selic):
+    return round(min(TAXA_MAX, max(TAXA_MIN, selic - CRESC_DIV_PP)), 4)
 
 
 # ----------------------------------------------------------------- Yahoo Finance
 def resumir_dividendos(serie):
     """serie: pandas.Series indexada por data (dividendos por ação, em R$)."""
     if serie is None or len(serie) == 0:
-        return {"dpa_12m": 0.0, "dpa_5a": None, "anos_dividendos": 0}
+        return {"dpa_12m": 0.0, "dpa_5a": 0.0, "anos_dividendos": 0}
     hoje = agora_utc()
     por_ano = {}
     soma_12m = 0.0
@@ -249,11 +249,13 @@ def resumir_dividendos(serie):
         if d >= hoje - timedelta(days=365):
             soma_12m += v
     ano = hoje.year
-    ultimos = [por_ano[a] for a in range(ano - 5, ano) if por_ano.get(a, 0) > 0]
+    # CORREÇÃO: média dos 5 anos fechados incluindo anos SEM dividendo como
+    # zero (antes dividia só pelos anos pagos e inflava o dpa_5a).
+    ultimos = [por_ano.get(a, 0.0) for a in range(ano - 5, ano)]
     return {
         "dpa_12m": round(soma_12m, 4),
-        "dpa_5a": round(sum(ultimos) / len(ultimos), 4) if ultimos else None,
-        "anos_dividendos": len(ultimos),
+        "dpa_5a": round(sum(ultimos) / 5.0, 4),
+        "anos_dividendos": sum(1 for v in ultimos if v > 0),
     }
 
 
@@ -263,6 +265,18 @@ def consultar_yahoo(ticker, precisa_div, precisa_setor):
     saida = {}
     if precisa_div:
         saida.update(resumir_dividendos(t.dividends))
+        # tendência: distância até a média móvel de 200 pregões e variação 12m
+        try:
+            hist = t.history(period="1y", auto_adjust=False)
+            fech = [float(v) for v in hist["Close"].dropna().tolist()] if hist is not None else []
+            if len(fech) >= 50:
+                mm = sum(fech[-200:]) / len(fech[-200:])
+                if mm > 0:
+                    saida["distancia_mm200"] = round((fech[-1] / mm - 1) * 100, 2)
+                if fech[0] > 0:
+                    saida["variacao_12m"] = round((fech[-1] / fech[0] - 1) * 100, 2)
+        except Exception:  # noqa: BLE001 - tendência é opcional, não derruba a rodada
+            pass
         saida["div_atualizado"] = agora_utc().isoformat(timespec="seconds")
     if precisa_setor:
         info = t.info or {}
@@ -290,11 +304,13 @@ def gravar(acoes, atualizado):
     os.makedirs(PASTA_SAIDA, exist_ok=True)
     pacote = {
         "atualizado": atualizado,
-        "fonte": "Fundamentus (mercado inteiro) + Yahoo Finance (dividendos e setor das finalistas)",
+        "fonte": "Fundamentus (todas as ações) + Yahoo Finance (dividendos, setor e tendência, em rodízio) + BCB (Selic)",
         "total": len(acoes),
-        "nota": ("dy, roe, roic, mrg_ebit, mrg_liq e cresc_rec_5a estão em pontos percentuais "
-                 "(6.5 = 6,5%). lpa = preco/pl e vpa = preco/pvp. dpa_5a = média anual dos "
-                 "dividendos dos últimos 5 anos fechados."),
+        "nota": ("dy, roe, roic, mrg_ebit, mrg_liq, cresc_rec_5a, dy_real, payout, "
+                 "distancia_mm200 e variacao_12m estão em pontos percentuais (6.5 = 6,5%). "
+                 "selic e taxa_exigida são fração decimal (0.0875 = 8,75%). "
+                 "dy é o do Fundamentus e pode divergir; dy_real = dpa_12m/preço. "
+                 "dpa_5a = média dos 5 anos fechados incluindo anos sem dividendo como zero."),
         "acoes": acoes,
     }
     with open(os.path.join(PASTA_SAIDA, "dados.json"), "w", encoding="utf-8") as f:
@@ -312,54 +328,99 @@ def gravar(acoes, atualizado):
 
 
 # ----------------------------------------------------------------- Principal
+CAMPOS_CACHE = ("dpa_12m", "dpa_5a", "anos_dividendos", "setor", "industria",
+                "setor_best", "distancia_mm200", "variacao_12m",
+                "div_atualizado", "setor_atualizado")
+
+
 def main():
     antigo = carregar_antigo()
-    print("1/3 Baixando o mercado inteiro (Fundamentus)...")
+    print("1/4 Baixando o mercado inteiro (Fundamentus)...")
     regs = parse_fundamentus(baixar_fundamentus())
     print(f"    {len(regs)} papéis lidos")
     if len(regs) < 200:
         sys.exit("Menos de 200 papéis lidos: o site mudou ou bloqueou. Dados antigos mantidos.")
 
-    sempre = ler_carteira()
-    finalistas = pre_selecionar(regs, N_FINALISTAS, sempre)
-    print(f"2/3 {len(finalistas)} finalistas (carteira própria incluída: {len(sempre)})")
-
-    print("3/3 Dividendos e setor (Yahoo), só do que está vencido no cache...")
-    chamadas = falhas_seguidas = 0
-    yahoo_ativo = True
-    acoes = []
-    for r in finalistas:
+    # TODAS as ações com preço > 0 (sem pré-seleção). Duplicata de ticker:
+    # fica a de maior liquidez. Classes diferentes (PETR3/PETR4) ficam ambas.
+    por_ticker = {}
+    for r in regs:
+        if not r.get("ticker") or not (r.get("preco") or 0) > 0:
+            continue
         t = r["ticker"]
+        if t not in por_ticker or (r.get("liq_2m") or 0) > (por_ticker[t].get("liq_2m") or 0):
+            por_ticker[t] = r
+    todos = list(por_ticker.values())
+    print(f"2/4 {len(todos)} ações com preço > 0 entram no CSV (todas, sem corte de 150)")
+
+    selic = buscar_selic(antigo)
+    taxa = taxa_exigida(selic)
+    print(f"3/4 Selic {selic*100:.2f}% -> taxa exigida {taxa*100:.2f}%")
+
+    acoes = []
+    for r in todos:
         reg = {c: r.get(c) for c in COLUNAS if c in r}
         reg["lpa"] = round(r["preco"] / r["pl"], 4) if r.get("pl") and r.get("preco") else None
         reg["vpa"] = round(r["preco"] / r["pvp"], 4) if r.get("pvp") and r.get("preco") else None
-        cache = antigo.get(t, {})
-        # reaproveita o que já tínhamos
-        for c in ("dpa_12m", "dpa_5a", "anos_dividendos", "setor", "industria", "setor_best",
-                  "div_atualizado", "setor_atualizado"):
+        cache = antigo.get(r["ticker"], {})
+        for c in CAMPOS_CACHE:
             if c in cache:
                 reg[c] = cache[c]
+        # ROIC/margem zerados (bancos/financeiras no Fundamentus) = sem dado,
+        # não zero de verdade: vira vazio para não punir na planilha.
+        for c in ("roic", "mrg_ebit", "mrg_liq", "ev_ebit", "ev_ebitda"):
+            if reg.get(c) == 0:
+                reg[c] = None
+        reg["selic"] = selic
+        reg["taxa_exigida"] = taxa
+        acoes.append(reg)
+
+    # Rodízio Yahoo: carteira primeiro, depois cache mais antigo (nunca
+    # buscado = idade máxima, vai na frente). Teto por rodada p/ caber em 30 min.
+    carteira = set(ler_carteira())
+    def vencido(a):
+        return (idade_dias(a.get("div_atualizado")) >= REFRESH_DIV_DIAS
+                or idade_dias(a.get("setor_atualizado")) >= REFRESH_SETOR_DIAS)
+    fila = [a for a in acoes if vencido(a)]
+    # idade com teto: na primeira carga todos estão "nunca buscados", então
+    # quem decide é a liquidez (papel negociado primeiro, resto no rodízio)
+    fila.sort(key=lambda a: (a["ticker"] not in carteira,
+                             -min(120, max(idade_dias(a.get("div_atualizado")),
+                                           idade_dias(a.get("setor_atualizado")))),
+                             -(a.get("liq_2m") or 0)))
+    lote = fila[:MAX_YAHOO_POR_RODADA]
+    print(f"4/4 Yahoo: {len(fila)} vencidos, atualizando {len(lote)} nesta rodada (rodízio)")
+    chamadas = falhas_seguidas = 0
+    inicio_yahoo = time.time()
+    for reg in lote:
+        if time.time() - inicio_yahoo > MAX_TEMPO_YAHOO_SEG:
+            print("    orçamento de tempo do Yahoo atingido; resto fica para a próxima rodada.")
+            break
         precisa_div = idade_dias(reg.get("div_atualizado")) >= REFRESH_DIV_DIAS
         precisa_setor = idade_dias(reg.get("setor_atualizado")) >= REFRESH_SETOR_DIAS
-        if yahoo_ativo and (precisa_div or precisa_setor):
-            try:
-                reg.update(consultar_yahoo(t, precisa_div, precisa_setor))
-                falhas_seguidas = 0
-            except Exception as e:  # noqa: BLE001
-                falhas_seguidas += 1
-                print(f"    aviso: {t} sem dados do Yahoo ({type(e).__name__})")
-                if falhas_seguidas >= MAX_FALHAS_SEGUIDAS:
-                    print("    Yahoo falhou várias vezes seguidas: usando só o cache nesta rodada.")
-                    yahoo_ativo = False
-            chamadas += 1
-            time.sleep(PAUSA_YAHOO)
-        acoes.append(reg)
+        try:
+            reg.update(consultar_yahoo(reg["ticker"], precisa_div, precisa_setor))
+            falhas_seguidas = 0
+        except Exception as e:  # noqa: BLE001
+            falhas_seguidas += 1
+            print(f"    aviso: {reg['ticker']} sem dados do Yahoo ({type(e).__name__})")
+            if falhas_seguidas >= MAX_FALHAS_SEGUIDAS:
+                print("    Yahoo falhou várias vezes seguidas: parando e usando só o cache.")
+                break
+        chamadas += 1
+        time.sleep(PAUSA_YAHOO)
+
+    # colunas derivadas (depois do Yahoo, com o cache que houver)
+    for reg in acoes:
+        preco, dpa, lpa = reg.get("preco"), reg.get("dpa_12m"), reg.get("lpa")
+        reg["dy_real"] = round(dpa / preco * 100, 2) if (dpa is not None and preco) else None
+        reg["payout"] = round(dpa / lpa * 100, 2) if (dpa is not None and lpa and lpa > 0) else None
 
     acoes.sort(key=lambda a: a["ticker"])
     gravar(acoes, agora_utc().isoformat(timespec="seconds"))
-    sem_div = sum(1 for a in acoes if a.get("dpa_5a") is None)
+    com_div = sum(1 for a in acoes if a.get("dpa_12m") is not None)
     print(f"Pronto: {len(acoes)} ações gravadas em '{PASTA_SAIDA}/'. "
-          f"Chamadas ao Yahoo: {chamadas}. Sem histórico de dividendos: {sem_div}.")
+          f"Chamadas ao Yahoo: {chamadas}. Com histórico de dividendos: {com_div}.")
 
 
 if __name__ == "__main__":
