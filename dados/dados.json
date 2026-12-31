@@ -1,5 +1,5 @@
 {
- "atualizado": "2026-12-31T01:52:33+00:00",
+ "atualizado": "2026-12-31T03:14:12+00:00",
  "fonte": "Fundamentus (todas as ações) + Yahoo Finance (dividendos, setor e tendência, em rodízio) + BCB (Selic)",
  "total": 393,
  "nota": "dy, roe, roic, mrg_ebit, mrg_liq, cresc_rec_5a, dy_real, payout, distancia_mm200 e variacao_12m estão em pontos percentuais (6.5 = 6,5%). selic e taxa_exigida são fração decimal (0.0875 = 8,75%). dy é o do Fundamentus e pode divergir; dy_real = dpa_12m/preço. dpa_5a = média dos 5 anos fechados incluindo anos sem dividendo como zero.",
