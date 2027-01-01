@@ -76,6 +76,10 @@ COLUNAS = [
     # dy_real/payout/distancia_mm200/variacao_12m em pontos percentuais;
     # selic/taxa_exigida como fração decimal (0.1375 = 13,75%).
     "dy_real", "payout", "selic", "taxa_exigida", "distancia_mm200", "variacao_12m",
+    # --- realidade Brasil (31/12/2026), sempre AO FINAL ---
+    # ipca_12m/juro_real em fração decimal; dolar_ptax em R$; controle e
+    # sensibilidade_juros são texto qualitativo documentado abaixo.
+    "ipca_12m", "dolar_ptax", "juro_real", "controle", "sensibilidade_juros",
 ]
 
 SETORES_PT = {
@@ -96,6 +100,59 @@ def campo_para(nome):
 
 # aproximação dos setores "BEST" do Barsi (bancos, energia, saneamento, seguros, telecom)
 BEST_PALAVRAS = ("Banks", "Insurance", "Utilities", "Telecom")
+
+# Controle estatal: lista CURADA por prefixo de ticker (revisada em
+# 31/12/2026). Só entra quem tem controle público conhecido:
+# federais: Petrobras, Banco do Brasil, BB Seguridade (controlada pelo BB),
+# Caixa Seguridade (controlada pela Caixa), Banco do Nordeste, Banco da
+# Amazônia, Telebras. Estaduais: Cemig (MG), Sanepar (PR), Banrisul (RS),
+# Celesc (SC), Casan (SC), Banese (SE), Banestes (ES), BRB/Banco de
+# Brasília (DF). Privatizadas NÃO entram: Eletrobras/Axia (2022), Copel
+# (2023), Sabesp (2024), Copasa (2026). Quem não está na lista sai como
+# "Privada" — é classificação por ausência nesta lista curada, não
+# garantia; revise a lista se houver privatização/estatização nova.
+PREFIXOS_ESTATAIS = (
+    "PETR", "BBAS", "BBSE", "CXSE", "BNBR", "BAZA", "TELB",
+    "CMIG", "SAPR", "BRSR", "CLSC", "CASN", "BGIP", "BEES", "BSLI",
+)
+# Prefixos cuja situação mudou recentemente ou é ambígua: marcados
+# "Verificar" em vez de chutar (Copasa privatizada em 2026 segundo a
+# imprensa; manter em observação até a próxima revisão da lista).
+PREFIXOS_VERIFICAR = ("CSMG",)
+
+
+def controle_de(ticker):
+    pref = (ticker or "")[:4].upper()
+    if pref in PREFIXOS_ESTATAIS:
+        return "Estatal"
+    if pref in PREFIXOS_VERIFICAR:
+        return "Verificar"
+    return "Privada"
+
+
+def sensibilidade_juros(setor, industria):
+    """Sensibilidade qualitativa a juros altos (Selic), por setor/indústria.
+
+    Regra documentada, não é medição estatística:
+    - Favorável: bancos/seguradoras (ganham com float e spread em juro
+      alto) e exportadoras de commodity (receita em dólar).
+    - Alta: consumo cíclico, imobiliário/construção (crédito caro mata
+      demanda e financiamento).
+    - Baixa: utilidade pública regulada e consumo defensivo (demanda
+      essencial, receita previsível; dívida alta é tratada à parte).
+    - Média: o resto / sem setor conhecido.
+    """
+    texto = f"{setor or ''} {industria or ''}"
+    if any(p in texto for p in ("Banks", "Insurance", "Financeiro")):
+        return "Favorável"
+    if any(p in texto for p in ("Oil", "Gas", "Mining", "Steel", "Paper",
+                                "Pulp", "Agricultural", "Petróleo")):
+        return "Favorável"
+    if setor in ("Consumo cíclico", "Imobiliário"):
+        return "Alta"
+    if setor in ("Utilidade pública", "Consumo defensivo"):
+        return "Baixa"
+    return "Média"
 
 
 # ----------------------------------------------------------------- Utilidades
@@ -232,6 +289,43 @@ def taxa_exigida(selic):
     return round(min(TAXA_MAX, max(TAXA_MIN, selic - CRESC_DIV_PP)), 4)
 
 
+def buscar_macro(cache_antigo):
+    """IPCA 12m (BCB série 433, composto dos últimos 12 meses) e dólar
+    PTAX venda (BCB série 10813). Fallback: último valor do cache, senão
+    None (a planilha usa o valor manual da Config; nunca inventamos)."""
+    ipca = dolar = None
+    try:
+        r = requests.get(
+            "https://api.bcb.gov.br/dados/serie/bcdata.sgs.433/dados/ultimos/12?formato=json",
+            timeout=30)
+        r.raise_for_status()
+        meses = [float(x["valor"]) / 100.0 for x in r.json()]
+        if len(meses) == 12:
+            acumulado = 1.0
+            for m in meses:
+                acumulado *= 1.0 + m
+            ipca = round(acumulado - 1.0, 6)
+    except Exception as e:  # noqa: BLE001
+        print(f"    aviso: IPCA do BCB falhou ({type(e).__name__})")
+    try:
+        r = requests.get(
+            "https://api.bcb.gov.br/dados/serie/bcdata.sgs.10813/dados/ultimos/1?formato=json",
+            timeout=30)
+        r.raise_for_status()
+        dolar = float(r.json()[0]["valor"])
+    except Exception as e:  # noqa: BLE001
+        print(f"    aviso: dólar PTAX do BCB falhou ({type(e).__name__})")
+    if ipca is None or dolar is None:
+        for a in cache_antigo.values():
+            if ipca is None and a.get("ipca_12m") is not None:
+                ipca = a["ipca_12m"]
+            if dolar is None and a.get("dolar_ptax") is not None:
+                dolar = a["dolar_ptax"]
+            if ipca is not None and dolar is not None:
+                break
+    return ipca, dolar
+
+
 # ----------------------------------------------------------------- Yahoo Finance
 def resumir_dividendos(serie):
     """serie: pandas.Series indexada por data (dividendos por ação, em R$)."""
@@ -304,13 +398,16 @@ def gravar(acoes, atualizado):
     os.makedirs(PASTA_SAIDA, exist_ok=True)
     pacote = {
         "atualizado": atualizado,
-        "fonte": "Fundamentus (todas as ações) + Yahoo Finance (dividendos, setor e tendência, em rodízio) + BCB (Selic)",
+        "fonte": "Fundamentus (todas as ações) + Yahoo Finance (dividendos, setor e tendência, em rodízio) + BCB (Selic, IPCA, dólar PTAX)",
         "total": len(acoes),
         "nota": ("dy, roe, roic, mrg_ebit, mrg_liq, cresc_rec_5a, dy_real, payout, "
                  "distancia_mm200 e variacao_12m estão em pontos percentuais (6.5 = 6,5%). "
                  "selic e taxa_exigida são fração decimal (0.0875 = 8,75%). "
                  "dy é o do Fundamentus e pode divergir; dy_real = dpa_12m/preço. "
-                 "dpa_5a = média dos 5 anos fechados incluindo anos sem dividendo como zero."),
+                 "dpa_5a = média dos 5 anos fechados incluindo anos sem dividendo como zero. "
+                 "ipca_12m e juro_real são fração decimal; dolar_ptax em R$ (BCB). "
+                 "controle: lista curada de estatais no coletor (revisada 31/12/2026). "
+                 "sensibilidade_juros: regra qualitativa por setor, não medição."),
         "acoes": acoes,
     }
     with open(os.path.join(PASTA_SAIDA, "dados.json"), "w", encoding="utf-8") as f:
@@ -362,7 +459,11 @@ def main():
 
     selic = buscar_selic(antigo)
     taxa = taxa_exigida(selic)
-    print(f"3/4 Selic {selic*100:.2f}% -> taxa exigida {taxa*100:.2f}%")
+    ipca_12m, dolar_ptax = buscar_macro(antigo)
+    juro_real = (round((1.0 + selic) / (1.0 + ipca_12m) - 1.0, 6)
+                 if ipca_12m is not None else None)
+    print(f"3/4 Selic {selic*100:.2f}% -> taxa exigida {taxa*100:.2f}% | "
+          f"IPCA 12m {ipca_12m} | dólar PTAX {dolar_ptax} | juro real {juro_real}")
 
     acoes = []
     for r in todos:
@@ -380,6 +481,10 @@ def main():
                 reg[c] = None
         reg["selic"] = selic
         reg["taxa_exigida"] = taxa
+        reg["ipca_12m"] = ipca_12m
+        reg["dolar_ptax"] = dolar_ptax
+        reg["juro_real"] = juro_real
+        reg["controle"] = controle_de(r["ticker"])
         acoes.append(reg)
 
     # Rodízio Yahoo: carteira primeiro, depois cache mais antigo (nunca
@@ -419,6 +524,7 @@ def main():
 
     # colunas derivadas (depois do Yahoo, com o cache que houver)
     for reg in acoes:
+        reg["sensibilidade_juros"] = sensibilidade_juros(reg.get("setor"), reg.get("industria"))
         preco, dpa, lpa = reg.get("preco"), reg.get("dpa_12m"), reg.get("lpa")
         reg["dy_real"] = round(dpa / preco * 100, 2) if (dpa is not None and preco) else None
         reg["payout"] = round(dpa / lpa * 100, 2) if (dpa is not None and lpa and lpa > 0) else None
