@@ -1,5 +1,5 @@
 {
- "atualizado": "2027-01-01T18:00:49+00:00",
+ "atualizado": "2027-01-02T02:09:34+00:00",
  "fonte": "Fundamentus (todas as ações) + Yahoo Finance (dividendos, setor e tendência, em rodízio) + BCB (Selic, IPCA, dólar PTAX)",
  "total": 393,
  "nota": "dy, roe, roic, mrg_ebit, mrg_liq, cresc_rec_5a, dy_real, payout, distancia_mm200 e variacao_12m estão em pontos percentuais (6.5 = 6,5%). selic e taxa_exigida são fração decimal (0.0875 = 8,75%). dy é o do Fundamentus e pode divergir; dy_real = dpa_12m/preço. dpa_5a = média dos 5 anos fechados incluindo anos sem dividendo como zero. ipca_12m e juro_real são fração decimal; dolar_ptax em R$ (BCB). controle: lista curada de estatais no coletor (revisada 31/12/2026). sensibilidade_juros: regra qualitativa por setor, não medição.",
